@@ -36,20 +36,88 @@ class moving_avg(nn.Module):
         return x
 
 
-class series_decomp(nn.Module):
+# class series_decomp(nn.Module):
+#     """
+#     Series decomposition block
+#     """
+#     def __init__(self, kernel_size):
+#         super(series_decomp, self).__init__()
+#         self.moving_avg = moving_avg(kernel_size, stride=1)
+
+#     def forward(self, x):
+#         moving_mean = self.moving_avg(x)
+#         res = x - moving_mean
+#         return res, moving_mean
+
+def series_decomp(x, kernel_size=25):
     """
-    Series decomposition block
+    Modified series decomposition using additive decomposition and EMD on trend.
+    Returns two series: Series1 (sum of significant IMFs) and Series2 (seasonal + residual + non-significant IMFs).
     """
-    def __init__(self, kernel_size):
-        super(series_decomp, self).__init__()
-        self.moving_avg = moving_avg(kernel_size, stride=1)
+    B, L, D = x.shape
+    x_np = x.detach().cpu().numpy()
+    
+    series1_list = []
+    series2_list = []
+    
+    for b in range(B):
+        for d in range(D):
+            single_series = pd.Series(x_np[b, :, d])
+            
+            # Additive decomposition
+            decompose = seasonal_decompose(single_series, model='additive', period=24, extrapolate_trend='freq')
+            trend = decompose.trend.fillna(method='ffill').fillna(method='bfill')
+            seasonal_comp = decompose.seasonal.fillna(method='ffill').fillna(method='bfill')
+            residual_comp = decompose.resid.fillna(method='ffill').fillna(method='bfill')
+            
+            # EMD on trend
+            emd_obj = EMD()
+            imfs = emd_obj.emd(trend.values)
+            
+            # Significance test
+            length = len(trend)
+            std = np.std(trend)
+            num_imfs = len(imfs)
+            N = 100
+            energies = np.zeros((N, num_imfs))
+            
+            for i in range(N):
+                noise = np.random.normal(0, std, length)
+                noise_imfs = emd_obj.emd(noise)
+                for j in range(min(num_imfs, len(noise_imfs))):
+                    energies[i, j] = np.sum(noise_imfs[j]**2) / length
+            
+            mean_energy = np.mean(energies, axis=0)
+            std_energy = np.std(energies, axis=0)
+            confidence = mean_energy + 1.96 * std_energy / np.sqrt(N)
+            data_energies = np.array([np.sum(imf**2) / length for imf in imfs])
+            significant = data_energies > confidence[:len(data_energies)]
+            
+            # Series 1: Sum of significant IMFs
+            sig_imfs = [imfs[j] for j in range(num_imfs) if significant[j]]
+            series1 = np.sum(sig_imfs, axis=0) if sig_imfs else np.zeros_like(trend.values)
+            
+            # Non-significant IMFs
+            non_sig_imfs = [imfs[j] for j in range(num_imfs) if not significant[j]]
+            non_sig_sum = np.sum(non_sig_imfs, axis=0) if non_sig_imfs else np.zeros_like(trend.values)
+            
+            # Series 2: Seasonal + residual + non-significant IMFs
+            series2 = seasonal_comp.values + residual_comp.values + non_sig_sum
+            
+            series1_list.append(series1)
+            series2_list.append(series2)
+    
+    # Stack back to tensor
+    series1_tensor = torch.tensor(np.stack(series1_list, axis=0), dtype=x.dtype, device=x.device)
+    series2_tensor = torch.tensor(np.stack(series2_list, axis=0), dtype=x.dtype, device=x.device)
+    
+    return series1_tensor, series2_tensor
 
-    def forward(self, x):
-        moving_mean = self.moving_avg(x)
-        res = x - moving_mean
-        return res, moving_mean
-
-
+def series_decomp_multi(x, kernel_sizes):
+    """
+    For multiple kernel sizes - delegate to single decomp.
+    """
+    return series_decomp(x)
 class EncoderLayer(nn.Module):
     """
     Autoformer encoder layer with the progressive decomposition architecture
