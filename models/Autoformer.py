@@ -19,7 +19,8 @@ class Model(nn.Module):
 
         # Decomp
         kernel_size = configs.moving_avg
-        self.decomp = series_decomp(kernel_size)
+        self.decomp = lambda x: series_decomp(x, kernel_size=configs.moving_avg)
+        # self.decomp = series_decomp(kernel_size)
 
         # Embedding
         # The series-wise connection inherently contains the sequential information.
